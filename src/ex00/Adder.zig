@@ -1,26 +1,30 @@
 const std = @import("std");
-const Adder = @This();
 
 pub fn adder(a: u32, b: u32) u32 {
-    var carry: u32 = a & b;
-    var result: u32 = a ^ b;
+    var sum = a;
+    var carry = b;
+
     while (carry != 0) {
-        const new_carry = carry << 1;
-        carry = result & new_carry;
-        result ^= new_carry;
+        const next_carry = (sum & carry) << 1;
+        sum = sum ^ carry;
+        carry = next_carry;
     }
-    return result;
+
+    return sum;
 }
 
 test adder {
-    var random_generator = std.Random.DefaultPrng.init(std.testing.random_seed);
+    var random_generator: std.Random.DefaultPrng = .init(std.testing.random_seed);
     const random = random_generator.random();
+    const max = std.math.maxInt(u32);
 
-    const test_number = random.uintAtMost(u16, std.math.maxInt(u16));
-    for (0..test_number) |_| {
-        const num1 = random.uintAtMost(u32, std.math.maxInt(u32));
-        const num2 = random.uintAtMost(u32, std.math.maxInt(u32));
-        try std.testing.expect(adder(num1, num2) == (num1 +% num2));
+    try std.testing.expectEqual(0, adder(0, 0));
+    try std.testing.expectEqual(0, adder(max, 1));
+    try std.testing.expectEqual(max - 1, adder(max, max));
+
+    for (0..10_000) |_| {
+        const a = random.int(u32);
+        const b = random.int(u32);
+        try std.testing.expectEqual(a +% b, adder(a, b));
     }
-    std.debug.print("Adder : test ran {d}\n", .{test_number});
 }

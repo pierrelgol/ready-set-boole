@@ -1,96 +1,59 @@
 const std = @import("std");
-const mem = std.mem;
-const EnumMap = std.EnumMap;
-const EnumSet = std.EnumSet;
-const ArrayList = std.ArrayListUnmanaged;
-const PermutationsSet = std.AutoArrayHashMapUnmanaged;
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const Parser = @import("../common/Parser.zig");
+const ast = @import("../common/AstNode.zig");
 
-const root = @import("../root.zig");
-const Token = root.Token;
-const TokenKind = root.TokenKind;
-const Lexer = root.Lexer;
-const Parser = root.Parser;
-const Ast = root.Ast;
-const AstNode = root.AstNode;
-const AstNodeKind = root.AstNode.Kind;
-const Variable = TokenKind.Variable;
-const AstEvaluator = root.AstEvaluator;
-const Interpreter = root.Interpreter;
+pub fn printTruthTable(gpa: Allocator, writer: *Writer, formula: []const u8) (Parser.Error || Writer.Error)!void {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
 
-pub const Permutation = EnumMap(Variable, bool);
-pub const TruthTable = struct {
-    gpa: mem.Allocator,
-    interpreter: Interpreter,
-    variables: EnumSet(Variable),
-    permutations: PermutationsSet(Permutation, void),
+    const root = try Parser.parse(arena_instance.allocator(), formula);
+    const variables = root.collectVariables();
 
-    pub fn init(gpa: mem.Allocator) TruthTable {
-        return .{
-            .gpa = gpa,
-            .interpreter = Interpreter.init(gpa),
-            .variables = EnumSet(Variable).initEmpty(),
-            .permutations = PermutationsSet(Permutation, void).empty,
-        };
-    }
-
-    pub fn deinit(self: *TruthTable) void {
-        self.interpreter.deinit();
-        self.permutations.deinit(self.gpa);
-    }
-
-    pub fn findAllVariables(self: *TruthTable, formula: []const u8) void {
-        // first we need to find all the different unique instance of variables;
-        for (formula) |token| {
-            const variable = Variable.variableFromU8(token) catch continue;
-            self.variables.setPresent(variable, true);
+    for ('A'..'Z' + 1) |letter| {
+        if (variables & ast.variableFromLetter(@intCast(letter)) != 0) {
+            try writer.print("| {c} ", .{@as(u8, @intCast(letter))});
         }
     }
+    try writer.writeAll("| = |\n");
 
-    pub fn isUniquePermutation(self: *TruthTable, permutation: *Permutation) bool {
-        return (self.permutations.getEntry(permutation.*)) != null;
-    }
+    try writer.splatBytesAll("|---", @popCount(variables) + 1);
+    try writer.writeAll("|\n");
 
-    pub fn createUniquePermutation(self: *TruthTable) !void {
-        const total_of_unique_variable: usize = self.variables.count();
-        const total_of_unique_permutations = std.math.pow(usize, 2, total_of_unique_variable);
-
-        for (0..total_of_unique_permutations) |i| {
-            var permutation = Permutation.initFull(false);
-            var var_index: usize = 0;
-            var it = self.variables.iterator();
-            while (it.next()) |variable| {
-                const is_true: bool = (i >> @truncate(var_index)) & 1 == 1;
-                permutation.put(variable, is_true);
-                var_index += 1;
+    var assignment: ast.VariableSet = 0;
+    while (true) {
+        for ('A'..'Z' + 1) |letter| {
+            const variable = ast.variableFromLetter(@intCast(letter));
+            if (variables & variable != 0) {
+                try writer.print("| {d} ", .{@intFromBool(assignment & variable != 0)});
             }
-            try self.permutations.putNoClobber(self.gpa, permutation, {});
+        }
+        try writer.print("| {d} |\n", .{@intFromBool(root.evaluate(assignment))});
+
+        assignment = ast.nextAssignment(assignment, variables);
+        if (assignment == 0) {
+            break;
         }
     }
+}
 
-    pub fn computeTruthThable(self: *TruthTable, formula: []const u8) !void {
-        const ast_or_error = self.interpreter.eval(formula);
-        if (ast_or_error) |ast| {
-            self.findAllVariables(formula);
-            try self.createUniquePermutation();
-            const ast_root = ast.root orelse return;
-            var it = self.permutations.iterator();
-            while (it.next()) |permutation_entry| {
-                const permutation = permutation_entry.key_ptr.*;
-                var evaluator = AstEvaluator.init(ast_root, permutation);
-                const evaluation_or_error = evaluator.eval() catch continue;
-                std.debug.print("{s}\n", .{if (evaluation_or_error) "True" else "False"});
-            }
-        } else |err| {
-            std.debug.print("error : {!}\n", .{err});
-        }
-    }
-};
+test printTruthTable {
+    var buffer: [512]u8 = undefined;
+    var writer: Writer = .fixed(&buffer);
+    try printTruthTable(std.testing.allocator, &writer, "AB&C|");
 
-test TruthTable {
-    const gpa = std.testing.allocator;
-
-    var truth_table: TruthTable = .init(gpa);
-    defer truth_table.deinit();
-
-    try truth_table.computeTruthThable("AB&");
+    try std.testing.expectEqualStrings(
+        \\| A | B | C | = |
+        \\|---|---|---|---|
+        \\| 0 | 0 | 0 | 0 |
+        \\| 0 | 0 | 1 | 1 |
+        \\| 0 | 1 | 0 | 0 |
+        \\| 0 | 1 | 1 | 1 |
+        \\| 1 | 0 | 0 | 0 |
+        \\| 1 | 0 | 1 | 1 |
+        \\| 1 | 1 | 0 | 1 |
+        \\| 1 | 1 | 1 | 1 |
+        \\
+    , writer.buffered());
 }

@@ -1,207 +1,109 @@
 const std = @import("std");
-const mem = std.mem;
-const heap = std.heap;
-const Token = @import("Token.zig").Token;
+const Allocator = std.mem.Allocator;
 const AstNode = @import("AstNode.zig").AstNode;
-const Stack = @import("Stack.zig").StackUnmanaged;
-const Ast = @import("Ast.zig").Ast;
-const assert = std.debug.assert;
+const BinaryOperator = @import("AstNode.zig").BinaryOperator;
+const variableFromLetter = @import("AstNode.zig").variableFromLetter;
 
-pub const Parser = struct {
-    inputs: []const Token,
-    ast: Ast,
+/// Every pass over the tree is recursive: this bound keeps them clear of a stack overflow,
+/// including on the normal forms, where each '=' or '^' becomes two levels.
+pub const max_depth = 2_000;
 
-    pub const Error = error{InvalidExpression} || mem.Allocator.Error;
+pub const Error = error{
+    EmptyFormula,
+    InvalidCharacter,
+    MissingOperand,
+    MissingOperator,
+    FormulaTooDeep,
+} || Allocator.Error;
 
-    pub fn init(gpa: mem.Allocator, inputs: []const Token) Error!Parser {
-        return .{
-            .inputs = inputs,
-            .ast = try Ast.initCapacity(gpa, inputs.len),
-        };
-    }
-
-    pub fn deinit(self: *Parser) void {
-        self.ast.deinit();
-    }
-
-    pub fn parse(self: *Parser, gpa: mem.Allocator) Error!Ast {
-        errdefer self.ast.deinit();
-
-        var stack: Stack(*AstNode) = .empty;
-        defer stack.deinit(gpa);
-
-        var lhs: ?*AstNode = null;
-        var rhs: ?*AstNode = null;
-
-        for (self.inputs) |token| {
-            const node = try self.ast.makeNode();
-            switch (token) {
-                .value, .variable => {
-                    node.* = AstNode.initLeaf(token);
-                },
-                .operator => |op| {
-                    if (op.isBinary()) {
-                        rhs = stack.pop();
-                        lhs = stack.pop();
-                        node.* = AstNode.initBinary(token, lhs, rhs);
-                    } else {
-                        lhs = stack.pop();
-                        node.* = AstNode.initUnary(token, lhs);
-                    }
-                },
-            }
-            try stack.push(gpa, node);
-        }
-
-        self.ast.root = stack.pop();
-        return self.ast;
-    }
-
-    pub fn format(
-        self: @This(),
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
-        try writer.print("inputs : \n", .{});
-        for (self.inputs, 0..) |token, idx| {
-            const is_last: bool = idx == (self.inputs.len -| 1);
-            if (is_last)
-                try writer.print("{}\n", .{token})
-            else
-                try writer.print("{},", .{token});
-        }
-        try writer.print("Ast : \n{}\n", .{self.ast});
-    }
+const Subtree = struct {
+    node: *const AstNode,
+    depth: usize,
 };
 
-test Parser {
-    const gpa = std.testing.allocator;
+/// The returned tree lives in `arena`.
+pub fn parse(arena: Allocator, formula: []const u8) Error!*const AstNode {
+    if (formula.len == 0) {
+        return error.EmptyFormula;
+    }
 
-    var tokens = [_]Token{
-        Token{ .value = .true },
-        Token{ .value = .false },
-        Token{ .operator = .conjunction },
-        Token{ .value = .false },
-        Token{ .operator = .disjunction },
-        Token{ .value = .true },
-        Token{ .operator = .exclusive_disjunction },
-        Token{ .operator = .negation },
-    };
+    const nodes = try arena.alloc(AstNode, formula.len);
+    var stack: std.ArrayList(Subtree) = try .initCapacity(arena, formula.len);
 
-    var parser = try Parser.init(gpa, tokens[0..]);
-    defer parser.deinit();
+    for (formula, nodes) |character, *node| {
+        var depth: usize = 1;
 
-    _ = try parser.parse(gpa);
-    std.debug.print("{}\n", .{parser});
+        switch (character) {
+            '0', '1' => node.* = .{ .value = character == '1' },
+            'A'...'Z' => node.* = .{ .variable = variableFromLetter(character) },
+            '!' => {
+                const operand = stack.pop() orelse return error.MissingOperand;
+
+                node.* = .{ .negation = operand.node };
+                depth += operand.depth;
+            },
+            '&', '|', '^', '>', '=' => {
+                const rhs = stack.pop() orelse return error.MissingOperand;
+                const lhs = stack.pop() orelse return error.MissingOperand;
+                const operator: BinaryOperator = @fromBackingInt(character);
+
+                node.* = .{ .binary = .{ .operator = operator, .lhs = lhs.node, .rhs = rhs.node } };
+                depth += @max(lhs.depth, rhs.depth);
+            },
+            else => return error.InvalidCharacter,
+        }
+
+        if (depth > max_depth) {
+            return error.FormulaTooDeep;
+        }
+
+        stack.appendAssumeCapacity(.{ .node = node, .depth = depth });
+    }
+
+    if (stack.items.len != 1) {
+        return error.MissingOperator;
+    }
+
+    return stack.items[0].node;
 }
 
-const testing = std.testing;
-const Lexer = @import("Lexer.zig").Lexer;
+test "invalid formulas are rejected" {
+    var arena_instance: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_instance.deinit();
 
-test "fuzz test1" {
-    const Context = struct {
-        fn testOne(_: @This(), input: []const u8) anyerror!void {
-            const gpa = testing.allocator;
+    const arena = arena_instance.allocator();
+    const too_deep = "1" ++ @as([max_depth]u8, @splat('!'));
 
-            const tokens = [_]Token{
-                Token{ .value = .true },
-                Token{ .value = .false },
-                Token{ .operator = .conjunction },
-                Token{ .value = .false },
-                Token{ .operator = .disjunction },
-                Token{ .value = .true },
-                Token{ .operator = .exclusive_disjunction },
-                Token{ .operator = .negation },
-            };
+    try std.testing.expectError(error.EmptyFormula, parse(arena, ""));
+    try std.testing.expectError(error.InvalidCharacter, parse(arena, "1a&"));
+    try std.testing.expectError(error.MissingOperand, parse(arena, "!"));
+    try std.testing.expectError(error.MissingOperand, parse(arena, "1&"));
+    try std.testing.expectError(error.MissingOperand, parse(arena, "11&&"));
+    try std.testing.expectError(error.MissingOperator, parse(arena, "11"));
+    try std.testing.expectError(error.FormulaTooDeep, parse(arena, too_deep));
+    _ = try parse(arena, too_deep[0..max_depth]);
+}
 
-            var lexer = Lexer.init(gpa, input) catch return;
-            defer lexer.deinit(gpa);
+test "fuzz: an accepted formula is written back unchanged" {
+    try std.testing.fuzz({}, fuzzRoundTrip, .{});
+}
 
-            const tok = lexer.lex() catch tokens[0..];
+fn fuzzRoundTrip(_: void, smith: *std.testing.Smith) !void {
+    var arena_instance: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_instance.deinit();
 
-            var parser = Parser.init(gpa, tok) catch return;
-            defer parser.deinit();
+    const alphabet = "01ABYZ!&|^>=?";
+    var formula: [64]u8 = undefined;
+    var length: usize = 0;
+    while (length < formula.len and !smith.eos()) {
+        formula[length] = alphabet[smith.index(alphabet.len)];
+        length += 1;
+    }
 
-            _ = parser.parse(gpa) catch {};
-        }
-    };
+    const root = parse(arena_instance.allocator(), formula[0..length]) catch return;
 
-    try std.testing.fuzz(Context{}, Context.testOne, .{
-        .corpus = &.{
-            "0!0>1000!",
-            "011111>!0",
-            "^1>0100!>",
-            "=&0!000!1",
-            "010!!010>",
-            ">111^0001",
-            "|0011000|",
-            "110001100",
-            "^1&111=0&",
-            "110!00011",
-            ">1|0&0000",
-            "100000&0=",
-            "101>0000&",
-            "|01=|>!!>",
-            "|10=&00^&",
-            "0!010|0=>",
-            "^!011>00^",
-            "1111^&110",
-            ">=0110>",
-            "0>&110",
-            ">1=01&0",
-            "0>|110",
-            "001110^",
-            ">000&>|",
-            "=11011^",
-            "^110|0=0>0",
-            "00&001>",
-            "&1>10^0001^1",
-            "01|111>",
-            "0^&=^1001",
-            "^0&&!^0",
-            "!>!1!0>1&00",
-            "0110=01",
-            "&111>0101^|",
-            "0110&1=",
-            "01&110&!&01>^=",
-            "10&1^>=",
-            "111=0^==&11",
-            "000110^",
-            "110>1^1010^",
-            "0&!!011",
-            "=10=1|1!=",
-            "^11&000",
-            "00!^=0&!0110",
-            "|>>|1|1",
-            "01^110101^0",
-            "=11&&0",
-            "0^10!11",
-            ">!0^|100",
-            "0^1010",
-            "0=0111100001",
-            "|0=00&101",
-            "0=|000001010",
-            "1&1>|001111||",
-            "100011!",
-            "0000^&",
-            "1^11=0",
-            "^11!0=00>>0",
-            "0=11!10>&|1101&1",
-            "00=&01=00=",
-            "|010^=00",
-            "0&1^1!11!|0!",
-            "|^101000111100=!",
-            ">01&|01011",
-            "10!=01|&^",
-            "1=1=000110=01001>=",
-            "10|1&0^&011000|=",
-            "|11010>|>0,",
-            "10!11!011",
-            "00|!100>00",
-            "01^|0011!11|",
-        },
-    });
+    var buffer: [formula.len]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try root.writeFormula(&writer);
+    try std.testing.expectEqualStrings(formula[0..length], writer.buffered());
 }

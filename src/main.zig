@@ -1,49 +1,45 @@
 const std = @import("std");
-const testing = std.testing;
+const boole = @import("boole");
 
-const BooleanEvaluator = @import("root.zig").BooleanEvaluator;
-const root = @import("root.zig");
-const Interpreter = root.Interpreter;
-const Repl = root.Repl;
+pub fn main(init: std.process.Init) !void {
+    var stdin_buffer: [64 * 1024]u8 = undefined;
+    var stdin_reader: std.Io.File.Reader = .initStreaming(.stdin(), init.io, &stdin_buffer);
 
-comptime {
-    testing.refAllDecls(@import("root.zig"));
-    testing.refAllDecls(@import("ex00/Adder.zig"));
-    testing.refAllDecls(@import("ex01/Multiplier.zig"));
-    testing.refAllDecls(@import("ex02/GrayCode.zig"));
-    testing.refAllDecls(@import("ex03/BooleanEvaluation.zig"));
-    testing.refAllDecls(@import("ex04/TruthTable.zig"));
-}
-
-pub fn main() !void {
-    var gpa_instance: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = gpa_instance.deinit();
-
-    const gpa = gpa_instance.allocator();
-
-    var interpreter = Interpreter.init(gpa);
-    defer interpreter.deinit();
-
-    var repl = Repl.init(gpa, ">>> ");
-    defer repl.deinit();
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &stdout_buffer);
+    const stdout = &stdout_writer.interface;
 
     while (true) {
-        var evaluator = BooleanEvaluator.init(gpa);
-        defer evaluator.deinit();
-        evaluator.ast = interpreter.evalRepl(&repl) catch |err| switch (err) {
-            error.CtrlC => break,
-            else => {
-                std.log.err("{!}", .{err});
-                continue;
-            },
-        };
-        repl.println("{?}", .{evaluator.ast}) catch break;
-        const evaluation = evaluator.evalExpression();
+        try stdout.writeAll(">>> ");
+        try stdout.flush();
 
-        if (evaluation) |valid| {
-            try repl.println("Result : {s}", .{if (valid) "True" else "False"});
-        } else |err| {
-            try repl.println("Error occurred : {!}", .{err});
-        }
+        const formula = try stdin_reader.interface.takeDelimiter('\n') orelse break;
+
+        describe(init.gpa, stdout, formula) catch |err| switch (err) {
+            error.WriteFailed => return err,
+            else => try stdout.print("error: {t}\n", .{err}),
+        };
     }
+
+    try stdout.writeByte('\n');
+    try stdout.flush();
+}
+
+fn describe(gpa: std.mem.Allocator, writer: *std.Io.Writer, formula: []const u8) !void {
+    var arena_instance: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+    const root = try boole.Parser.parse(arena, formula);
+
+    try root.writeTree(arena, writer);
+
+    if (root.collectVariables() == 0) {
+        try writer.print("value: {}\n", .{root.evaluate(0)});
+        return;
+    }
+
+    try writer.print("satisfiable: {}\n", .{try boole.sat(arena, formula)});
+    try writer.print("NNF: {s}\n", .{try boole.negationNormalForm(arena, formula)});
+    try writer.print("CNF: {s}\n", .{try boole.conjunctiveNormalForm(arena, formula)});
 }
